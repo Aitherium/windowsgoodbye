@@ -10,21 +10,25 @@ powershell -ExecutionPolicy Bypass -File .\WindowsGoodbye.ps1           # instal
 
 ## What it does
 
-1. Checks WSL2 is ready. If WSL is missing, it prints the one admin command to install it and stops.
+1. Checks WSL2 is ready and verifies at least 10 GB of free disk space. If WSL is missing,
+   it prints the one admin command to install it and stops.
 2. Downloads the prebuilt awnix filesystem from this repo's latest release and checks every part
-   against `SHA256SUMS`.
-3. `wsl --import awnix %LOCALAPPDATA%wnix\wsl <awnix-rootfs.tar.gz> --version 2`, checks it
-   starts, and opens it.
+   (and the joined tarball when listed) against `SHA256SUMS`.
+3. Runs `wsl --import awnix %LOCALAPPDATA%\awnix\wsl <awnix-rootfs.tar.gz> --version 2`,
+   ensures `/etc/wsl.conf` enables `[boot]` `systemd=true` (restarting the WSL2 distro and
+   verifying `systemd` is PID 1), and opens a shell.
 
 The filesystem is built by `.github/workflows/rootfs.yml` on Linux: `docker export` of the public
-`ghcr.io/aitherium/awnix` image (the engine applies OCI layers and whiteouts), then the tarball is
-imported back and booted (`/etc/os-release`, bash, systemd) before the release is published.
+`ghcr.io/aitherium/awnix:beta` image (the engine applies OCI layers and whiteouts, with
+`/etc/wsl.conf` `[boot]` `systemd=true` baked in), then the tarball is imported back and booted
+(`/etc/os-release`, `/etc/wsl.conf`, bash, systemd) before the release is published.
 `tools/merge_layers.py` is a pure-Python fallback for building it without Docker.
 
 ## What it never does
 
-No boot entries, no boot-order change, no reboot, no drivers, no admin prompt. `-Uninstall` is
-`wsl --unregister awnix`, and Windows is exactly as it was.
+No boot entries, no boot-order change, no reboot, no drivers, no admin prompt. To uninstall
+(whether you ran a local copy or `irm a30.run/goodbye | iex`), run `wsl --unregister awnix`
+(or `.\WindowsGoodbye.ps1 -Uninstall`), and Windows is exactly as it was.
 
 ## Needs
 

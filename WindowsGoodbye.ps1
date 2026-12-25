@@ -56,19 +56,68 @@ param(
 
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version 3.0
-[Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+try {
+    [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
+} catch {
+    [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+}
 
 function Say([string]$m, [string]$c = 'Cyan') { Write-Host "[windowsgoodbye] $m" -ForegroundColor $c }
 function Fail([string]$m) { Write-Host "[windowsgoodbye] $m" -ForegroundColor Red; exit 1 }
 
-# wsl.exe prints UTF-16; read it as text we can match on.
+# wsl.exe prints UTF-16 and writes errors to stderr; PS 5.1 treats native stderr as terminating under Stop.
 function Invoke-Wsl([string[]]$WslArgs) {
-    $old = [Console]::OutputEncoding
+    $oldEnc = [Console]::OutputEncoding
+    $oldEap = $ErrorActionPreference
     try {
         [Console]::OutputEncoding = [Text.Encoding]::Unicode
-        $out = & wsl.exe @WslArgs 2>&1 | Out-String
+        $ErrorActionPreference = 'Continue'
+        $out = (& wsl.exe @WslArgs 2>&1 | ForEach-Object { "$_" } | Out-String)
         return @{ Code = $LASTEXITCODE; Text = ($out -replace "`0", '') }
-    } finally { [Console]::OutputEncoding = $old }
+    } finally {
+        $ErrorActionPreference = $oldEap
+        [Console]::OutputEncoding = $oldEnc
+    }
+}
+
+function Merge-WslConfIni([string]$Text) {
+    $lines = @()
+    if ($Text) { $lines = ($Text -replace "`r", '') -split "`n" }
+    $out = New-Object System.Collections.Generic.List[string]
+    $inBoot = $false; $done = $false; $seenBoot = $false
+    foreach ($ln in $lines) {
+        if ($ln -match '^\s*\[([^\]]+)\]\s*$') {
+            if ($inBoot -and -not $done) { $out.Add('systemd=true'); $done = $true }
+            $inBoot = ($Matches[1].Trim().ToLower() -eq 'boot')
+            if ($inBoot) { $seenBoot = $true }
+        } elseif ($inBoot -and (-not $done) -and ($ln -match '^\s*systemd\s*=')) {
+            $out.Add('systemd=true'); $done = $true; continue
+        }
+        $out.Add($ln)
+    }
+    if ($inBoot -and -not $done) { $out.Add('systemd=true') }
+    if (-not $seenBoot) {
+        if ($out.Count -gt 0 -and $out[$out.Count - 1].Trim() -ne '') { $out.Add('') }
+        $out.Add('[boot]')
+        $out.Add('systemd=true')
+    }
+    return ($out -join "`n")
+}
+
+function Get-FreeDriveBytes([string]$Path) {
+    try {
+        $root = [IO.Path]::GetPathRoot($Path)
+        if ($root) {
+            $di = New-Object IO.DriveInfo($root)
+            if ($di.IsReady) { return [int64]$di.AvailableFreeSpace }
+        }
+    } catch {}
+    try {
+        $drv = $Path.Substring(0, 1).ToUpper()
+        return [int64](Get-PSDrive -Name $drv -ErrorAction Stop).Free
+    } catch {
+        return [int64]-1
+    }
 }
 
 function Test-DistroExists([string]$Name) {
@@ -77,7 +126,7 @@ function Test-DistroExists([string]$Name) {
     return @($r.Text -split "`r?`n" | ForEach-Object { $_.Trim() }) -contains $Name
 }
 
-# ── 0. Uninstall ─────────────────────────────────────────────────────────────
+# -- 0. Uninstall -------------------------------------------------------------
 if ($Uninstall) {
     if (-not (Test-DistroExists $DistroName)) { Say "No distro named '$DistroName'. Nothing to remove." 'Yellow'; exit 0 }
     if ($DryRun) { Say "DRY RUN: would run wsl --unregister $DistroName (this deletes its disk)."; exit 0 }
@@ -87,13 +136,16 @@ if ($Uninstall) {
     exit 0
 }
 
-# ── 1. WSL2 present? ─────────────────────────────────────────────────────────
+# -- 1. WSL2 present? ---------------------------------------------------------
 if (-not (Get-Command wsl.exe -ErrorAction SilentlyContinue)) {
     Fail "WSL is not installed. Run this once in an admin PowerShell, reboot if asked, then run Windows Goodbye again:`n    wsl --install --no-distribution"
 }
 $st = Invoke-Wsl @('--status')
-if ($st.Code -ne 0 -and $st.Text -notmatch 'Default Version|Default Distribution|version') {
-    Fail "WSL is present but not ready: $($st.Text.Trim())`nRun 'wsl --install --no-distribution' in an admin PowerShell, then try again."
+if ($st.Code -ne 0) {
+    $ls = Invoke-Wsl @('--list', '--quiet')
+    if ($ls.Code -ne 0) {
+        Fail "WSL is present but not ready: $($st.Text.Trim())`nRun 'wsl --install --no-distribution' in an admin PowerShell, then try again."
+    }
 }
 if (Test-DistroExists $DistroName) {
     Say "awnix is already installed as '$DistroName'." 'Green'
@@ -101,7 +153,7 @@ if (Test-DistroExists $DistroName) {
     exit 0
 }
 
-# ── 2. Download the prebuilt awnix filesystem (verified) ────────────────────
+# -- 2. Download the prebuilt awnix filesystem (verified) ---------------------
 # Built once on Linux by this repo's rootfs workflow (docker export, then booted and checked
 # before release). Split under GitHub's 2 GiB asset cap; every part is checked against
 # SHA256SUMS before anything is imported. No Python and no layer handling on this PC.
@@ -109,15 +161,33 @@ if (Test-DistroExists $DistroName) {
 $gh = @{ 'User-Agent' = 'windowsgoodbye' }
 if ($env:GITHUB_TOKEN) { $gh['Authorization'] = "Bearer $($env:GITHUB_TOKEN)" }
 $rel = Invoke-RestMethod -Headers $gh "https://api.github.com/repos/$Repo/releases/latest"
-$parts = @($rel.assets | Where-Object { $_.name -like 'awnix-rootfs.tar.gz.part*' } | Sort-Object name)
+$parts = @($rel.assets | Where-Object { $_.name -like 'awnix-rootfs.tar.gz.part*' } | Sort-Object {
+    if ($_.name -match '\.part(\d+)$') { [int]$Matches[1] } else { [int]::MaxValue }
+})
 $sums = $rel.assets | Where-Object { $_.name -eq 'SHA256SUMS' } | Select-Object -First 1
 if (-not $parts.Count -or -not $sums) { Fail "The release $($rel.tag_name) has no awnix filesystem yet." }
-$total = ($parts | Measure-Object -Property size -Sum).Sum
+$total = [int64](($parts | Measure-Object -Property size -Sum).Sum)
 Say ("Release {0}: {1} part(s), {2:N0} MB to download." -f $rel.tag_name, $parts.Count, ($total / 1MB))
 
+$minInstallBytes = [int64](10GB)
+$installFree = Get-FreeDriveBytes $InstallDir
+if ($installFree -ge 0 -and $installFree -lt $minInstallBytes) {
+    Fail ("Not enough free space for '$InstallDir': {0:N1} GB free, need at least 10.0 GB." -f ($installFree / 1GB))
+}
+$installRoot = [IO.Path]::GetPathRoot($InstallDir)
+$tempRoot = [IO.Path]::GetPathRoot($env:TEMP)
+if ($tempRoot -and $installRoot -and ($tempRoot.ToUpper() -ne $installRoot.ToUpper())) {
+    $minTempBytes = [int64][math]::Max([double](4GB), [double](2 * $total))
+    $tempFree = Get-FreeDriveBytes $env:TEMP
+    if ($tempFree -ge 0 -and $tempFree -lt $minTempBytes) {
+        Fail ("Not enough free space in TEMP ($env:TEMP): {0:N1} GB free, need at least {1:N1} GB." -f ($tempFree / 1GB), ($minTempBytes / 1GB))
+    }
+}
+
 if ($DryRun) {
-    Say "DRY RUN: would download $($parts.Count) part(s), check SHA256SUMS, and run:" 'Yellow'
-    Say "  wsl --import $DistroName `"$InstallDir`" <awnix-rootfs.tar.gz> --version 2" 'Yellow'
+    if ($installFree -ge 0) { Say ("Free space check OK ({0:N1} GB available)." -f ($installFree / 1GB)) }
+    Say "DRY RUN: would download $($parts.Count) part(s), check SHA256SUMS, ensure /etc/wsl.conf systemd=true, and run:" 'Yellow'
+    Say "  wsl --import $DistroName `"$InstallDir`" <awnix-rootfs.tar.gz> --version $WslVersion" 'Yellow'
     exit 0
 }
 
@@ -126,15 +196,21 @@ New-Item -ItemType Directory -Force -Path $work | Out-Null
 try {
     $want = @{}
     function Get-Asset($a, $out) {
-        if ($env:GITHUB_TOKEN) {
-            $hh = @{ 'User-Agent' = 'windowsgoodbye'; Authorization = "Bearer $($env:GITHUB_TOKEN)"; Accept = 'application/octet-stream' }
-            Invoke-WebRequest -UseBasicParsing -Headers $hh -Uri $a.url -OutFile $out
-        } else { Invoke-WebRequest -UseBasicParsing -Uri $a.browser_download_url -OutFile $out }
+        $oldProg = $ProgressPreference
+        try {
+            $ProgressPreference = 'SilentlyContinue'
+            if ($env:GITHUB_TOKEN) {
+                $hh = @{ 'User-Agent' = 'windowsgoodbye'; Authorization = "Bearer $($env:GITHUB_TOKEN)"; Accept = 'application/octet-stream' }
+                Invoke-WebRequest -UseBasicParsing -Headers $hh -Uri $a.url -OutFile $out
+            } else { Invoke-WebRequest -UseBasicParsing -Uri $a.browser_download_url -OutFile $out }
+        } finally {
+            $ProgressPreference = $oldProg
+        }
     }
     $sumsFile = Join-Path $work 'SHA256SUMS'
     Get-Asset $sums $sumsFile
     foreach ($line in ((Get-Content -Raw $sumsFile) -split "`r?`n")) {
-        if ($line -match '^([0-9a-f]{64})\s+\*?(\S+)$') { $want[$Matches[2]] = $Matches[1] }
+        if ($line -match '^([0-9a-fA-F]{64})\s+\*?(\S+)$') { $want[$Matches[2]] = $Matches[1].ToLower() }
     }
     $rootTar = Join-Path $work 'awnix-rootfs.tar.gz'
     $outStream = [IO.File]::Create($rootTar)
@@ -154,15 +230,49 @@ try {
             Remove-Item -LiteralPath $f -Force
         }
     } finally { $outStream.Dispose() }
+    if ($want.ContainsKey('awnix-rootfs.tar.gz')) {
+        $wholeGot = (Get-FileHash -Algorithm SHA256 -Path $rootTar).Hash.ToLower()
+        if ($wholeGot -ne $want['awnix-rootfs.tar.gz']) {
+            Fail "Joined awnix-rootfs.tar.gz failed its checksum. Nothing was installed."
+        }
+    }
 
-    # ── 4. Import + open ─────────────────────────────────────────────────────
+    # -- 4. Import + systemd + open -------------------------------------------
     New-Item -ItemType Directory -Force -Path $InstallDir | Out-Null
-    Say "Importing into WSL2 as '$DistroName' ($InstallDir)..."
+    Say "Importing into WSL$WslVersion as '$DistroName' ($InstallDir)..."
     $r = Invoke-Wsl @('--import', $DistroName, $InstallDir, $rootTar, '--version', $WslVersion)
     if ($r.Code -ne 0) { Fail "wsl --import failed: $($r.Text.Trim())" }
-    $probe = Invoke-Wsl @('-d', $DistroName, '--', 'cat', '/etc/os-release')
-    if ($probe.Code -ne 0) { Fail "Imported, but it does not start: $($probe.Text.Trim()). Remove it with -Uninstall." }
-    Say "awnix is installed. Remove it any time with: .\WindowsGoodbye.ps1 -Uninstall" 'Green'
+    $probe = Invoke-Wsl @('-d', $DistroName, '-u', 'root', '--', 'cat', '/etc/os-release')
+    if ($probe.Code -ne 0) { Fail "Imported, but it does not start: $($probe.Text.Trim()). Remove it with: wsl --unregister $DistroName" }
+
+    $curConf = (Invoke-Wsl @('-d', $DistroName, '-u', 'root', '--', 'sh', '-c', 'cat /etc/wsl.conf 2>/dev/null || true')).Text -replace "`r", ''
+    $newConf = Merge-WslConfIni $curConf
+    if ($newConf.TrimEnd("`n") -ne $curConf.TrimEnd("`n")) {
+        $b64 = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($newConf + "`n"))
+        $wr = Invoke-Wsl @('-d', $DistroName, '-u', 'root', '--', 'sh', '-c', "echo $b64 | base64 -d > /etc/wsl.conf")
+        if ($wr.Code -ne 0) { Fail "Imported, but could not write /etc/wsl.conf: $($wr.Text.Trim()). Remove it with: wsl --unregister $DistroName" }
+    }
+    if ($WslVersion -eq '2') {
+        $null = Invoke-Wsl @('--terminate', $DistroName)
+        $systemdOk = $false
+        for ($try = 0; $try -lt 30; $try++) {
+            $comm = Invoke-Wsl @('-d', $DistroName, '-u', 'root', '--', 'cat', '/proc/1/comm')
+            if ($comm.Code -eq 0 -and $comm.Text.Trim() -eq 'systemd') {
+                $systemdOk = $true
+                break
+            }
+            Start-Sleep -Seconds 2
+        }
+        if (-not $systemdOk) {
+            Fail "Imported '$DistroName', but systemd did not become PID 1. Run 'wsl --update' in an admin PowerShell and retry, or remove it with: wsl --unregister $DistroName"
+        }
+    } else {
+        $chkConf = Invoke-Wsl @('-d', $DistroName, '-u', 'root', '--', 'grep', '-q', '^systemd=true', '/etc/wsl.conf')
+        if ($chkConf.Code -ne 0) {
+            Fail "Imported '$DistroName', but /etc/wsl.conf is missing systemd=true. Remove it with: wsl --unregister $DistroName"
+        }
+    }
+    Say "awnix is installed. Remove it any time with: wsl --unregister $DistroName" 'Green'
 } finally {
     Remove-Item -LiteralPath $work -Recurse -Force -ErrorAction SilentlyContinue
 }
