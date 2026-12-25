@@ -65,18 +65,25 @@ try {
 function Say([string]$m, [string]$c = 'Cyan') { Write-Host "[windowsgoodbye] $m" -ForegroundColor $c }
 function Fail([string]$m) { Write-Host "[windowsgoodbye] $m" -ForegroundColor Red; exit 1 }
 
-# wsl.exe prints UTF-16 and writes errors to stderr; PS 5.1 treats native stderr as terminating under Stop.
+# wsl.exe emits UTF-8 when WSL_UTF8=1 (matching Linux stdout) and writes errors to stderr; PS 5.1 treats native stderr as terminating under Stop.
 function Invoke-Wsl([string[]]$WslArgs) {
     $oldEnc = [Console]::OutputEncoding
     $oldEap = $ErrorActionPreference
+    $oldWslUtf8 = $env:WSL_UTF8
     try {
-        [Console]::OutputEncoding = [Text.Encoding]::Unicode
+        $env:WSL_UTF8 = '1'
+        [Console]::OutputEncoding = [Text.Encoding]::UTF8
         $ErrorActionPreference = 'Continue'
         $out = (& wsl.exe @WslArgs 2>&1 | ForEach-Object { "$_" } | Out-String)
         return @{ Code = $LASTEXITCODE; Text = ($out -replace "`0", '') }
     } finally {
         $ErrorActionPreference = $oldEap
         [Console]::OutputEncoding = $oldEnc
+        if ($null -eq $oldWslUtf8) {
+            Remove-Item Env:\WSL_UTF8 -ErrorAction SilentlyContinue
+        } else {
+            $env:WSL_UTF8 = $oldWslUtf8
+        }
     }
 }
 

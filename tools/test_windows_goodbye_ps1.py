@@ -27,7 +27,12 @@ def test_invoke_wsl_handles_ps51_stderr_without_terminating():
     body = text[start:end]
     assert "$ErrorActionPreference = 'Continue'" in body
     assert "$ErrorActionPreference = $oldEap" in body
+    assert "$env:WSL_UTF8 = '1'" in body
+    assert "[Console]::OutputEncoding = [Text.Encoding]::UTF8" in body
+    assert "[Text.Encoding]::Unicode" not in body
     assert "[Console]::OutputEncoding = $oldEnc" in body
+    assert "Env:\\WSL_UTF8" in body
+    assert '$out -replace "`0", \'\'' in body
 
 
 def test_wsl_readiness_check_is_locale_neutral():
