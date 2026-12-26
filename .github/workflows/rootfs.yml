@@ -10,7 +10,7 @@ on:
     inputs:
       image:
         description: awnix image
-        default: ghcr.io/aitherium/awnix:latest
+        default: ghcr.io/aitherium/awnix:beta
   push:
     branches: [main]
     paths: [.github/workflows/rootfs.yml]
@@ -23,19 +23,34 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 60
     env:
-      IMAGE: ${{ inputs.image || 'ghcr.io/aitherium/awnix:latest' }}
+      IMAGE: ${{ inputs.image || 'ghcr.io/aitherium/awnix:beta' }}
     steps:
       - name: Free disk
         run: |
           sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
           df -h / | tail -1
 
-      - name: Pull and flatten (linux/amd64)
+      - name: Pull, bake /etc/wsl.conf systemd=true, and flatten (linux/amd64)
         run: |
           docker pull --platform linux/amd64 "$IMAGE"
           DIGEST=$(docker inspect --format '{{index .RepoDigests 0}}' "$IMAGE")
           echo "DIGEST=$DIGEST" >> "$GITHUB_ENV"
-          cid=$(docker create --platform linux/amd64 "$IMAGE" /bin/true)
+          cid=$(docker run -d --platform linux/amd64 --entrypoint /bin/sh "$IMAGE" -c '
+            if [ -f /etc/wsl.conf ] && grep -q "^systemd=true" /etc/wsl.conf; then
+              exit 0
+            fi
+            if [ -f /etc/wsl.conf ] && grep -q "^\[boot\]" /etc/wsl.conf; then
+              awk "/^\\[boot\\]/{print; print \"systemd=true\"; next} !/^systemd=/{print}" /etc/wsl.conf > /etc/wsl.conf.new && mv /etc/wsl.conf.new /etc/wsl.conf
+            else
+              printf "\n[boot]\nsystemd=true\n" >> /etc/wsl.conf
+            fi
+          ')
+          rc=$(docker wait "$cid")
+          if [ "$rc" != "0" ]; then
+            docker logs "$cid" || true
+            docker rm "$cid" >/dev/null 2>&1 || true
+            exit 1
+          fi
           docker export "$cid" -o awnix-rootfs.tar
           docker rm "$cid"
           ls -la awnix-rootfs.tar
@@ -46,14 +61,15 @@ jobs:
           docker run --rm awnix-wsl-check:latest cat /etc/os-release | tee os-release.txt
           grep -q '^ID=' os-release.txt
           docker run --rm awnix-wsl-check:latest sh -c 'test -x /usr/bin/bash && test -d /usr/lib/systemd && echo "bash + systemd present"'
+          docker run --rm awnix-wsl-check:latest grep -q '^systemd=true' /etc/wsl.conf
 
       - name: Compress, split under the 2 GiB asset cap, checksum
         run: |
           gzip -6 -c awnix-rootfs.tar > awnix-rootfs.tar.gz
           rm awnix-rootfs.tar
           split -b 1900M -d -a 1 awnix-rootfs.tar.gz awnix-rootfs.tar.gz.part
+          sha256sum awnix-rootfs.tar.gz awnix-rootfs.tar.gz.part* > SHA256SUMS
           rm awnix-rootfs.tar.gz
-          sha256sum awnix-rootfs.tar.gz.part* > SHA256SUMS
           cat SHA256SUMS
           ls -la awnix-rootfs.tar.gz.part*
 
@@ -62,6 +78,6 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           TAG="rootfs-$(date -u +%Y%m%d-%H%M)"
-          printf 'awnix WSL rootfs from %s\n\nBuilt by docker export; booted and checked (/etc/os-release, bash, systemd) before publishing.\n' "$DIGEST" > notes.md
+          printf 'awnix WSL rootfs from %s\n\nBuilt by docker export with /etc/wsl.conf ([boot] systemd=true); booted and checked (/etc/os-release, /etc/wsl.conf, bash, systemd) before publishing.\n' "$DIGEST" > notes.md
           gh release create "$TAG" -R "$GITHUB_REPOSITORY" --title "$TAG" --notes-file notes.md --latest \
             awnix-rootfs.tar.gz.part* SHA256SUMS os-release.txt
