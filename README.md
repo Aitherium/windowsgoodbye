@@ -19,7 +19,7 @@ powershell -ExecutionPolicy Bypass -File .\WindowsGoodbye.ps1           # instal
    verifying `systemd` is PID 1), and opens a shell.
 
 The filesystem is built by `.github/workflows/rootfs.yml` on Linux: `docker export` of the public
-`ghcr.io/aitherium/awnix:beta` image (the engine applies OCI layers and whiteouts, with
+`ghcr.io/aitherium/awnix:stable` image (the engine applies OCI layers and whiteouts, with
 `/etc/wsl.conf` `[boot]` `systemd=true` baked in), then the tarball is imported back and booted
 (`/etc/os-release`, `/etc/wsl.conf`, bash, systemd) before the release is published.
 `tools/merge_layers.py` is a pure-Python fallback for building it without Docker.
@@ -50,4 +50,4 @@ Windows 10/11 x86_64 with WSL2 and PowerShell 5.1+. About 1.6 GB of download.
 
 The reboot-into-awnix path (bare metal) and Hyper-V are not in this version.
 
-MIT licence.
+MIT + NO CLAUDE License (`LicenseRef-MITNC-1.0`, see [LICENSE](LICENSE)).

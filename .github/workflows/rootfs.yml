@@ -10,7 +10,7 @@ on:
     inputs:
       image:
         description: awnix image
-        default: ghcr.io/aitherium/awnix:beta
+        default: ghcr.io/aitherium/awnix:stable
   push:
     branches: [main]
     paths: [.github/workflows/rootfs.yml]
@@ -23,7 +23,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 60
     env:
-      IMAGE: ${{ inputs.image || 'ghcr.io/aitherium/awnix:beta' }}
+      IMAGE: ${{ inputs.image || 'ghcr.io/aitherium/awnix:stable' }}
     steps:
       - name: Free disk
         run: |
