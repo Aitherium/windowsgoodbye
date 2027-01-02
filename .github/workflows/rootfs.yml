@@ -76,7 +76,8 @@ jobs:
           gzip -6 -c awnix-rootfs.tar > awnix-rootfs.tar.gz
           rm awnix-rootfs.tar
           split -b 1900M -d -a 1 awnix-rootfs.tar.gz awnix-rootfs.tar.gz.part
-          sha256sum awnix-rootfs.tar.gz awnix-rootfs.tar.gz.part* awnix-rootfs.spdx.json > SHA256SUMS
+          sha256sum awnix-rootfs.tar.gz awnix-rootfs.tar.gz.part* > SHA256SUMS
+          sha256sum awnix-rootfs.spdx.json >> SHA256SUMS
           rm awnix-rootfs.tar.gz
           cat SHA256SUMS
           ls -la awnix-rootfs.tar.gz.part*
