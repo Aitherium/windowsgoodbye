@@ -17,6 +17,8 @@ on:
 
 permissions:
   contents: write
+  id-token: write
+  attestations: write
 
 jobs:
   build:
@@ -63,15 +65,29 @@ jobs:
           docker run --rm awnix-wsl-check:latest sh -c 'test -x /usr/bin/bash && test -d /usr/lib/systemd && echo "bash + systemd present"'
           docker run --rm awnix-wsl-check:latest grep -q '^systemd=true' /etc/wsl.conf
 
+      - name: Generate SPDX SBOM for rootfs image (Syft)
+        run: |
+          docker run --rm -v /var/run/docker.sock:/var/run/docker.sock \
+            docker.io/anchore/syft:v1.20.0@sha256:b46e597614ddc78621e560af3fabf9346e35462ea1c886a38b30bcc7ca601a73 \
+            docker:awnix-wsl-check:latest -o spdx-json > awnix-rootfs.spdx.json
+
       - name: Compress, split under the 2 GiB asset cap, checksum
         run: |
           gzip -6 -c awnix-rootfs.tar > awnix-rootfs.tar.gz
           rm awnix-rootfs.tar
           split -b 1900M -d -a 1 awnix-rootfs.tar.gz awnix-rootfs.tar.gz.part
-          sha256sum awnix-rootfs.tar.gz awnix-rootfs.tar.gz.part* > SHA256SUMS
+          sha256sum awnix-rootfs.tar.gz awnix-rootfs.tar.gz.part* awnix-rootfs.spdx.json > SHA256SUMS
           rm awnix-rootfs.tar.gz
           cat SHA256SUMS
           ls -la awnix-rootfs.tar.gz.part*
+
+      - name: Attest rootfs build provenance (SLSA)
+        uses: actions/attest-build-provenance@e8998f949152b193b063cb0ec769d69d929409be # v2
+        with:
+          subject-path: |
+            awnix-rootfs.tar.gz.part*
+            SHA256SUMS
+            awnix-rootfs.spdx.json
 
       - name: Publish release
         env:
@@ -80,4 +96,4 @@ jobs:
           TAG="rootfs-$(date -u +%Y%m%d-%H%M)"
           printf 'awnix WSL rootfs from %s\n\nBuilt by docker export with /etc/wsl.conf ([boot] systemd=true); booted and checked (/etc/os-release, /etc/wsl.conf, bash, systemd) before publishing.\n' "$DIGEST" > notes.md
           gh release create "$TAG" -R "$GITHUB_REPOSITORY" --title "$TAG" --notes-file notes.md --latest \
-            awnix-rootfs.tar.gz.part* SHA256SUMS os-release.txt
+            awnix-rootfs.tar.gz.part* SHA256SUMS os-release.txt awnix-rootfs.spdx.json
