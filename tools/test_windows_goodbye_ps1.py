@@ -76,9 +76,10 @@ def test_uninstall_hint_uses_wsl_unregister_and_readme_fixes_path():
     assert "systemd=true" in readme
 
 
-def test_rootfs_workflow_uses_beta_bakes_wsl_conf_and_hashes_whole_tarball():
+def test_rootfs_workflow_uses_stable_bakes_wsl_conf_and_hashes_whole_tarball():
     wf = ROOTFS_YML.read_text(encoding="utf-8")
-    assert "ghcr.io/aitherium/awnix:beta" in wf
+    assert "ghcr.io/aitherium/awnix:stable" in wf
+    assert "ghcr.io/aitherium/awnix:beta" not in wf
     assert "ghcr.io/aitherium/awnix:latest" not in wf
     assert "/etc/wsl.conf" in wf
     assert "systemd=true" in wf
